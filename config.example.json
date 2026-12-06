@@ -1,0 +1,14 @@
+{
+  "interval_minutes": 30,
+  "model": "haiku",
+  "prompt": "hi",
+  "claude_bin": null,
+  "credentials_path": "~/.claude/.credentials.json",
+  "network_timeout_seconds": 60,
+  "cli_timeout_seconds": 90,
+  "skip_if_weekly_percent_gte": 100.0,
+  "active_hours": null,
+  "dry_run": false,
+  "log_max_bytes": 1048576,
+  "log_backup_count": 2
+}

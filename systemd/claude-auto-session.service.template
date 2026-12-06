@@ -1,0 +1,13 @@
+[Unit]
+Description=Claude Auto-Session Quota Check and Session Starter
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=180
+# Hold a sleep inhibitor lock as root (no polkit prompts when woken from sleep/lid closed),
+# then immediately drop privileges to the target user before running Python/Claude CLI.
+ExecStart=/usr/bin/systemd-inhibit --what=sleep --who=claude-auto-session --why="Checking Claude quota and starting session window" --mode=block /usr/sbin/runuser -u {{USER}} -- /usr/bin/env HOME={{HOME}} PATH={{HOME}}/.local/bin:/usr/local/bin:/usr/bin:/bin /usr/bin/python3 {{SCRIPT_PATH}} check
+StandardOutput=journal
+StandardError=journal
