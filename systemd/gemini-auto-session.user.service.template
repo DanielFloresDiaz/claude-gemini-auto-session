@@ -1,0 +1,11 @@
+[Unit]
+Description=Gemini Auto-Session Quota Check and Session Starter (User Service)
+After=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=240
+Environment=PATH={{HOME}}/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 {{SCRIPT_PATH}} check
+StandardOutput=journal
+StandardError=journal

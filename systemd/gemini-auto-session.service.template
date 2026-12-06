@@ -1,0 +1,18 @@
+[Unit]
+Description=Gemini Auto-Session Quota Check and Session Starter
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=240
+# When the timer wakes the system (WakeSystem=true), the unit can start a few
+# hundred ms before systemd-logind marks the 'suspend' operation as finished. During
+# that window logind rejects new sleep inhibitors ("The operation inhibition has been
+# requested for is already running"). Wait (up to 30s) until a probe lock succeeds.
+ExecStartPre=/bin/sh -c 'i=0; while [ $$i -lt 60 ]; do /usr/bin/systemd-inhibit --what=sleep --who=gemini-auto-session --why=probe --mode=block /bin/true 2>/dev/null && exit 0; i=$$((i+1)); sleep 0.5; done; echo "sleep inhibitor still unavailable after 30s, trying anyway" >&2; exit 0'
+# Hold a sleep inhibitor lock as root (no polkit prompts when woken from sleep/lid closed),
+# then immediately drop privileges to the target user before running Python/Antigravity CLI.
+ExecStart=/usr/bin/systemd-inhibit --what=sleep --who=gemini-auto-session --why="Checking Gemini quota and starting session window" --mode=block /usr/sbin/runuser -u {{USER}} -- /usr/bin/env HOME={{HOME}} PATH={{HOME}}/.local/bin:/usr/local/bin:/usr/bin:/bin /usr/bin/python3 {{SCRIPT_PATH}} check
+StandardOutput=journal
+StandardError=journal

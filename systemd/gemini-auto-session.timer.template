@@ -1,0 +1,13 @@
+[Unit]
+Description=Run Gemini Auto-Session every 30 minutes (wakes system from sleep)
+
+[Timer]
+OnCalendar=*:00/30:00
+OnBootSec=1min
+AccuracySec=1min
+Persistent=true
+WakeSystem=true
+Unit=gemini-auto-session.service
+
+[Install]
+WantedBy=timers.target

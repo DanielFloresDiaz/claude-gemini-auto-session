@@ -1,9 +1,15 @@
 {
   "interval_minutes": 30,
+  "providers": "auto",
   "model": "haiku",
   "prompt": "hi",
   "claude_bin": null,
   "credentials_path": "~/.claude/.credentials.json",
+  "gemini_bin": null,
+  "gemini_prompt": "hi",
+  "gemini_groups": {
+    "gemini": "gemini-4-hydrogen-low"
+  },
   "network_timeout_seconds": 60,
   "cli_timeout_seconds": 90,
   "skip_if_weekly_percent_gte": 100.0,
