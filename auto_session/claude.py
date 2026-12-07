@@ -37,6 +37,10 @@ USAGE_API_URL = "https://api.anthropic.com/api/oauth/usage"
 USAGE_API_HOST = "api.anthropic.com"
 USAGE_API_PORT = 443
 OAUTH_BETA_HEADER = "oauth-2025-04-20"
+OAUTH_TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
+OAUTH_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+TOKEN_EXPIRY_BUFFER_MS = 5 * 60 * 1000  # Refresh 5 minutes before expiry
+POST_PING_RETRY_DELAYS = (2.0, 4.0, 6.0)
 CLAUDE_LOCK_FILE = "claude.lock"
 CLAUDE_TIMER_UNIT = "claude-auto-session.timer"
 
@@ -204,19 +208,90 @@ def load_oauth_token(credentials_path: Path) -> tuple[str, int | None]:
     return str(oauth["accessToken"]), oauth.get("expiresAt")
 
 
-def refresh_token_via_cli(claude_bin: str) -> None:
-    """Invoke `claude auth status` to let Claude CLI refresh OAuth tokens if needed."""
-    logger.info("[claude] Attempting to refresh OAuth token via Claude CLI...")
+def save_oauth_credentials(credentials_path: Path, data: dict[str, Any]) -> None:
+    """Atomically write Claude credentials file while preserving 0600 permissions."""
+    credentials_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = credentials_path.with_name(f"{credentials_path.name}.tmp.{os.getpid()}")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
-        subprocess.run(
-            [claude_bin, "auth", "status"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, credentials_path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def refresh_oauth_token(
+    credentials_path: Path,
+    claude_version: str = "2.1.0",
+    timeout: int = 20,
+) -> str:
+    """Exchange the stored OAuth refreshToken for a new accessToken and persist it."""
+    if not credentials_path.exists():
+        raise FileNotFoundError(
+            f"Claude credentials not found at {credentials_path}. Run 'claude auth login' first."
         )
-    except (OSError, subprocess.SubprocessError) as exc:
-        logger.warning("[claude] Token refresh check via CLI failed: %s", exc)
+    with credentials_path.open("r", encoding="utf-8") as f:
+        data = json.load(f)
+    oauth = data.get("claudeAiOauth")
+    if not isinstance(oauth, dict) or not oauth.get("refreshToken"):
+        raise ValueError(
+            f"Missing claudeAiOauth.refreshToken in {credentials_path}. Run 'claude auth login'."
+        )
+
+    logger.info("[claude] Refreshing OAuth access token via %s...", OAUTH_TOKEN_URL)
+    body = json.dumps(
+        {
+            "grant_type": "refresh_token",
+            "refresh_token": str(oauth["refreshToken"]),
+            "client_id": OAUTH_CLIENT_ID,
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        OAUTH_TOKEN_URL,
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": f"claude-code/{claude_version}",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            token_data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")[:300]
+        raise RuntimeError(
+            f"OAuth token refresh failed (HTTP {exc.code}): {err_body}"
+        ) from exc
+
+    new_access_token = token_data.get("access_token")
+    if not new_access_token:
+        raise RuntimeError("OAuth token refresh response did not contain access_token")
+
+    oauth["accessToken"] = str(new_access_token)
+    if token_data.get("refresh_token"):
+        oauth["refreshToken"] = str(token_data["refresh_token"])
+    if token_data.get("expires_in") is not None:
+        expires_at_ms = int((time.time() + float(token_data["expires_in"])) * 1000)
+        oauth["expiresAt"] = expires_at_ms
+        expires_dt = datetime.fromtimestamp(expires_at_ms / 1000.0, tz=timezone.utc)
+        logger.info(
+            "[claude] OAuth token refreshed successfully (expires at %s).",
+            format_local_time(expires_dt),
+        )
+    else:
+        logger.info("[claude] OAuth token refreshed successfully.")
+
+    # Persist rotated refreshToken and new accessToken atomically before using them.
+    save_oauth_credentials(credentials_path, data)
+    return str(new_access_token)
 
 
 def fetch_usage_payload(
@@ -339,6 +414,7 @@ def send_haiku_ping(
     model: str = "haiku",
     prompt: str = "hi",
     timeout_seconds: int = 90,
+    cwd: str | None = None,
 ) -> tuple[bool, str]:
     """Send a minimal non-interactive request via Claude CLI using the Haiku model."""
     cmd = [
@@ -366,6 +442,7 @@ def send_haiku_ping(
             capture_output=True,
             text=True,
             timeout=timeout_seconds,
+            cwd=cwd,
             check=False,
         )
     except subprocess.TimeoutExpired:
@@ -385,24 +462,46 @@ def send_haiku_ping(
 
 def query_quota_with_refresh(
     credentials_path: Path,
-    claude_bin: str | None,
-    claude_version: str,
+    claude_bin: str | None = None,
+    claude_version: str = "2.1.0",
 ) -> QuotaStatus:
-    """Fetch usage status; if token is expired or returns 401, refresh via CLI and retry once."""
+    """Fetch usage status; if token is expired/expiring or returns 401, refresh OAuth token and retry once."""
+    del claude_bin  # Kept for signature compatibility; refresh uses the OAuth token endpoint directly.
     token, expires_at_ms = load_oauth_token(credentials_path)
-    if expires_at_ms and time.time() * 1000 >= expires_at_ms and claude_bin:
-        refresh_token_via_cli(claude_bin)
-        token, _ = load_oauth_token(credentials_path)
+    refreshed = False
+
+    now_ms = time.time() * 1000
+    if expires_at_ms is not None and now_ms >= (expires_at_ms - TOKEN_EXPIRY_BUFFER_MS):
+        try:
+            token = refresh_oauth_token(credentials_path, claude_version=claude_version)
+            refreshed = True
+        except Exception as exc:
+            if now_ms < expires_at_ms:
+                logger.warning(
+                    "[claude] Proactive OAuth refresh failed (%s); trying current token...",
+                    exc,
+                )
+            else:
+                raise
 
     try:
         payload = fetch_usage_payload(token, claude_version=claude_version)
     except urllib.error.HTTPError as exc:
-        if exc.code == 401 and claude_bin:
-            logger.warning(
-                "[claude] Usage API returned 401; refreshing token and retrying..."
-            )
-            refresh_token_via_cli(claude_bin)
-            token, _ = load_oauth_token(credentials_path)
+        if exc.code == 401 and not refreshed:
+            # Another process may have already refreshed the file on disk.
+            disk_token, _ = load_oauth_token(credentials_path)
+            if disk_token != token:
+                logger.info(
+                    "[claude] Usage API returned 401; retrying with updated token from disk..."
+                )
+                token = disk_token
+            else:
+                logger.warning(
+                    "[claude] Usage API returned 401; refreshing OAuth token and retrying..."
+                )
+                token = refresh_oauth_token(
+                    credentials_path, claude_version=claude_version
+                )
             payload = fetch_usage_payload(token, claude_version=claude_version)
         else:
             body = exc.read().decode("utf-8", errors="replace")[:300]
@@ -524,11 +623,13 @@ def run_claude_cycle(
                 )
                 return 1
             else:
+                state_dir.mkdir(parents=True, exist_ok=True)
                 ok, detail = send_haiku_ping(
                     claude_bin=claude_bin,
                     model=str(config["model"]),
                     prompt=str(config["prompt"]),
                     timeout_seconds=int(config["cli_timeout_seconds"]),
+                    cwd=str(state_dir),
                 )
                 ping_detail = detail
                 if not ok:
@@ -545,12 +646,21 @@ def run_claude_cycle(
                 last_ping_at = datetime.now(timezone.utc).isoformat()
                 logger.info("[claude] Haiku ping succeeded: %s", detail)
 
-                # Re-query usage after a brief delay to record the new reset timestamp
-                time.sleep(2)
-                try:
-                    status = query_quota_with_refresh(
-                        credentials_path, claude_bin, claude_version
-                    )
+                # Re-query usage with short backoff until the newly started window propagates
+                confirmed = False
+                for delay in POST_PING_RETRY_DELAYS:
+                    time.sleep(delay)
+                    try:
+                        status = query_quota_with_refresh(
+                            credentials_path, claude_bin, claude_version
+                        )
+                        confirmed = True
+                        if status.session_active:
+                            break
+                    except Exception as exc:
+                        logger.warning("[claude] Post-ping quota verification failed: %s", exc)
+                        break
+                if confirmed:
                     logger.info(
                         "[claude] Confirmed session window | Active: %s | Quota left: %.1f%% | "
                         "Resets in %s (%s)",
@@ -559,8 +669,6 @@ def run_claude_cycle(
                         format_duration(status.seconds_until_session_reset),
                         format_local_time(status.session_resets_at),
                     )
-                except Exception as exc:
-                    logger.warning("[claude] Post-ping quota verification failed: %s", exc)
 
         record = {
             "quota": status.to_dict(),
@@ -585,7 +693,8 @@ def print_claude_status(
         credentials_path = Path(os.path.expanduser(str(config["credentials_path"])))
         status = query_quota_with_refresh(credentials_path, claude_bin, claude_version)
         quota = status.to_dict()
-        state = load_claude_state(state_dir) or {}
+        state = dict(load_claude_state(state_dir) or {})
+        state.pop("last_error", None)
     else:
         state = load_claude_state(state_dir)
         if not state or "quota" not in state:

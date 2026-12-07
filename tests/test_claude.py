@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import io
 import json
+import os
+import stat
 import tempfile
+import time
 import unittest
+import urllib.error
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
@@ -188,6 +193,7 @@ class TestClaudeCycle(unittest.TestCase):
                 model="haiku",
                 prompt="hi",
                 timeout_seconds=90,
+                cwd=str(state_dir),
             )
             saved = claude.load_claude_state(state_dir)
             assert saved is not None
@@ -259,6 +265,215 @@ class TestClaudeCycle(unittest.TestCase):
             saved = claude.load_claude_state(state_dir)
             assert saved is not None
             self.assertEqual(saved["last_action"], "skipped_weekly_limit")
+
+    def test_post_ping_retries_until_session_active(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state_dir = tmp_path / "state"
+            creds = tmp_path / "creds.json"
+            creds.write_text(json.dumps({"claudeAiOauth": {"accessToken": "tok"}}), encoding="utf-8")
+
+            inactive_status = claude.QuotaStatus(
+                checked_at=datetime(2026, 12, 6, 9, 0, tzinfo=timezone.utc),
+                session_active=False,
+                session_utilization_pct=0.0,
+                session_quota_left_pct=100.0,
+                session_resets_at=None,
+                weekly_utilization_pct=20.0,
+                weekly_quota_left_pct=80.0,
+                weekly_resets_at=datetime(2026, 12, 10, 0, 0, tzinfo=timezone.utc),
+            )
+            active_status = claude.QuotaStatus(
+                checked_at=datetime(2026, 12, 6, 9, 0, 6, tzinfo=timezone.utc),
+                session_active=True,
+                session_utilization_pct=0.0,
+                session_quota_left_pct=100.0,
+                session_resets_at=datetime(2026, 12, 6, 14, 0, tzinfo=timezone.utc),
+                weekly_utilization_pct=20.0,
+                weekly_quota_left_pct=80.0,
+                weekly_resets_at=datetime(2026, 12, 10, 0, 0, tzinfo=timezone.utc),
+            )
+
+            with (
+                mock.patch.object(claude, "wait_for_network", return_value=True),
+                mock.patch.object(claude, "find_claude_binary", return_value="/fake/claude"),
+                mock.patch.object(claude, "detect_claude_version", return_value="2.1.337"),
+                mock.patch.object(
+                    claude,
+                    "query_quota_with_refresh",
+                    side_effect=[inactive_status, inactive_status, active_status],
+                ) as query_mock,
+                mock.patch.object(claude, "send_haiku_ping", return_value=(True, "Hi!")),
+                mock.patch.object(claude.time, "sleep") as sleep_mock,
+            ):
+                rc = claude.run_claude_cycle(self._make_config(creds), state_dir)
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(query_mock.call_count, 3)
+            self.assertEqual(sleep_mock.call_count, 2)
+            saved = claude.load_claude_state(state_dir)
+            assert saved is not None
+            self.assertTrue(saved["quota"]["session_active"])
+
+
+class TestClaudeOAuthRefresh(unittest.TestCase):
+    def _mock_urlopen_response(self, payload: dict) -> mock.MagicMock:
+        raw = json.dumps(payload).encode("utf-8")
+        resp = mock.MagicMock()
+        resp.read.return_value = raw
+        resp.__enter__.return_value = resp
+        resp.__exit__.return_value = False
+        return resp
+
+    def test_refresh_oauth_token_updates_credentials_atomically(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            creds = Path(tmp) / ".credentials.json"
+            original = {
+                "claudeAiOauth": {
+                    "accessToken": "old-access",
+                    "refreshToken": "old-refresh",
+                    "expiresAt": 1000,
+                    "scopes": ["user:inference", "user:profile"],
+                    "subscriptionType": "pro",
+                },
+                "otherKey": "keep-me",
+            }
+            creds.write_text(json.dumps(original), encoding="utf-8")
+
+            resp = self._mock_urlopen_response(
+                {
+                    "access_token": "new-access",
+                    "refresh_token": "new-refresh",
+                    "expires_in": 28800,
+                }
+            )
+            with mock.patch.object(claude.urllib.request, "urlopen", return_value=resp) as urlopen_mock:
+                before = time.time()
+                token = claude.refresh_oauth_token(creds, claude_version="2.1.337")
+
+            self.assertEqual(token, "new-access")
+            req = urlopen_mock.call_args.args[0]
+            self.assertEqual(req.full_url, claude.OAUTH_TOKEN_URL)
+            self.assertEqual(req.get_method(), "POST")
+            sent = json.loads(req.data.decode("utf-8"))
+            self.assertEqual(sent["grant_type"], "refresh_token")
+            self.assertEqual(sent["refresh_token"], "old-refresh")
+            self.assertEqual(sent["client_id"], claude.OAUTH_CLIENT_ID)
+
+            updated = json.loads(creds.read_text(encoding="utf-8"))
+            self.assertEqual(updated["otherKey"], "keep-me")
+            self.assertEqual(updated["claudeAiOauth"]["accessToken"], "new-access")
+            self.assertEqual(updated["claudeAiOauth"]["refreshToken"], "new-refresh")
+            self.assertEqual(updated["claudeAiOauth"]["scopes"], ["user:inference", "user:profile"])
+            self.assertEqual(updated["claudeAiOauth"]["subscriptionType"], "pro")
+            self.assertGreaterEqual(
+                updated["claudeAiOauth"]["expiresAt"], int((before + 28790) * 1000)
+            )
+            mode = stat.S_IMODE(os.stat(creds).st_mode)
+            self.assertEqual(mode, 0o600)
+
+    def test_query_quota_refreshes_expired_token_proactively(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            creds = Path(tmp) / ".credentials.json"
+            creds.write_text(
+                json.dumps(
+                    {
+                        "claudeAiOauth": {
+                            "accessToken": "expired-token",
+                            "refreshToken": "rt-1",
+                            "expiresAt": int((time.time() - 60) * 1000),
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            usage_payload = {
+                "five_hour": {"utilization": 10.0, "resets_at": "2099-01-01T00:00:00+00:00"}
+            }
+            with (
+                mock.patch.object(claude, "refresh_oauth_token", return_value="fresh-token") as refresh_mock,
+                mock.patch.object(claude, "fetch_usage_payload", return_value=usage_payload) as fetch_mock,
+            ):
+                status = claude.query_quota_with_refresh(creds, claude_version="2.1.337")
+
+            self.assertTrue(status.session_active)
+            refresh_mock.assert_called_once_with(creds, claude_version="2.1.337")
+            fetch_mock.assert_called_once_with("fresh-token", claude_version="2.1.337")
+
+    def test_query_quota_refreshes_once_on_401(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            creds = Path(tmp) / ".credentials.json"
+            creds.write_text(
+                json.dumps(
+                    {
+                        "claudeAiOauth": {
+                            "accessToken": "stale-token",
+                            "refreshToken": "rt-1",
+                            "expiresAt": int((time.time() + 3600) * 1000),
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            http_401 = urllib.error.HTTPError(
+                claude.USAGE_API_URL, 401, "Unauthorized", {}, io.BytesIO(b"unauthorized")
+            )
+            usage_payload = {
+                "five_hour": {"utilization": 5.0, "resets_at": "2099-01-01T00:00:00+00:00"}
+            }
+            with (
+                mock.patch.object(claude, "refresh_oauth_token", return_value="fresh-token") as refresh_mock,
+                mock.patch.object(
+                    claude, "fetch_usage_payload", side_effect=[http_401, usage_payload]
+                ) as fetch_mock,
+            ):
+                status = claude.query_quota_with_refresh(creds, claude_version="2.1.337")
+
+            self.assertTrue(status.session_active)
+            refresh_mock.assert_called_once_with(creds, claude_version="2.1.337")
+            self.assertEqual(fetch_mock.call_count, 2)
+            self.assertEqual(fetch_mock.call_args_list[0].args[0], "stale-token")
+            self.assertEqual(fetch_mock.call_args_list[1].args[0], "fresh-token")
+
+    def test_query_quota_on_401_uses_disk_token_if_another_process_refreshed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            creds = Path(tmp) / ".credentials.json"
+            creds.write_text(
+                json.dumps(
+                    {
+                        "claudeAiOauth": {
+                            "accessToken": "old-token",
+                            "refreshToken": "rt-1",
+                            "expiresAt": int((time.time() + 3600) * 1000),
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            usage_payload = {
+                "five_hour": {"utilization": 5.0, "resets_at": "2099-01-01T00:00:00+00:00"}
+            }
+
+            def fake_fetch(token: str, claude_version: str = "2.1.0") -> dict:
+                if token == "old-token":
+                    # Simulate another Claude process refreshing the file on disk concurrently
+                    creds.write_text(
+                        json.dumps({"claudeAiOauth": {"accessToken": "disk-fresh-token"}}),
+                        encoding="utf-8",
+                    )
+                    raise urllib.error.HTTPError(
+                        claude.USAGE_API_URL, 401, "Unauthorized", {}, io.BytesIO(b"unauthorized")
+                    )
+                return usage_payload
+
+            with (
+                mock.patch.object(claude, "refresh_oauth_token") as refresh_mock,
+                mock.patch.object(claude, "fetch_usage_payload", side_effect=fake_fetch),
+            ):
+                status = claude.query_quota_with_refresh(creds, claude_version="2.1.337")
+
+            self.assertTrue(status.session_active)
+            refresh_mock.assert_not_called()
 
 
 if __name__ == "__main__":
