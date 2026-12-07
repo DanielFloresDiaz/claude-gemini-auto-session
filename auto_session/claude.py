@@ -40,6 +40,8 @@ OAUTH_BETA_HEADER = "oauth-2025-04-20"
 OAUTH_TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
 OAUTH_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
 TOKEN_EXPIRY_BUFFER_MS = 5 * 60 * 1000  # Refresh 5 minutes before expiry
+OAUTH_REFRESH_RETRY_DELAYS = (2.0, 5.0)
+OAUTH_REFRESH_MAX_RETRY_AFTER = 15.0
 POST_PING_RETRY_DELAYS = (2.0, 4.0, 6.0)
 CLAUDE_LOCK_FILE = "claude.lock"
 CLAUDE_TIMER_UNIT = "claude-auto-session.timer"
@@ -226,6 +228,36 @@ def save_oauth_credentials(credentials_path: Path, data: dict[str, Any]) -> None
         raise
 
 
+def _parse_retry_after(headers: Any, default_delay: float) -> float:
+    """Parse numeric Retry-After header, clamped to [1.0, OAUTH_REFRESH_MAX_RETRY_AFTER]."""
+    if headers is None:
+        return default_delay
+    raw = headers.get("Retry-After") if hasattr(headers, "get") else None
+    if not raw:
+        return default_delay
+    try:
+        secs = float(str(raw).strip())
+    except ValueError:
+        return default_delay
+    return max(1.0, min(OAUTH_REFRESH_MAX_RETRY_AFTER, secs))
+
+
+def _disk_token_is_fresh(
+    credentials_path: Path, previous_token: str | None
+) -> str | None:
+    """Return updated accessToken from disk if another process already refreshed it."""
+    try:
+        disk_token, disk_expires_ms = load_oauth_token(credentials_path)
+    except Exception:
+        return None
+    now_ms = time.time() * 1000
+    if disk_token != previous_token and (
+        disk_expires_ms is None or disk_expires_ms > now_ms
+    ):
+        return disk_token
+    return None
+
+
 def refresh_oauth_token(
     credentials_path: Path,
     claude_version: str = "2.1.0",
@@ -244,7 +276,7 @@ def refresh_oauth_token(
             f"Missing claudeAiOauth.refreshToken in {credentials_path}. Run 'claude auth login'."
         )
 
-    logger.info("[claude] Refreshing OAuth access token via %s...", OAUTH_TOKEN_URL)
+    previous_token = str(oauth.get("accessToken") or "")
     body = json.dumps(
         {
             "grant_type": "refresh_token",
@@ -252,25 +284,53 @@ def refresh_oauth_token(
             "client_id": OAUTH_CLIENT_ID,
         }
     ).encode("utf-8")
-    req = urllib.request.Request(
-        OAUTH_TOKEN_URL,
-        data=body,
-        headers={
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "User-Agent": f"claude-code/{claude_version}",
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            token_data = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace")[:300]
-        raise RuntimeError(
-            f"OAuth token refresh failed (HTTP {exc.code}): {err_body}"
-        ) from exc
 
+    token_data: dict[str, Any] | None = None
+    total_attempts = 1 + len(OAUTH_REFRESH_RETRY_DELAYS)
+    for attempt in range(total_attempts):
+        if attempt == 0:
+            logger.info("[claude] Refreshing OAuth access token via %s...", OAUTH_TOKEN_URL)
+        req = urllib.request.Request(
+            OAUTH_TOKEN_URL,
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": f"claude-code/{claude_version}",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                token_data = json.loads(resp.read().decode("utf-8"))
+            break
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace")[:300]
+            retryable = exc.code == 429 or 500 <= exc.code < 600
+            if retryable and attempt < len(OAUTH_REFRESH_RETRY_DELAYS):
+                fresh = _disk_token_is_fresh(credentials_path, previous_token)
+                if fresh:
+                    logger.info(
+                        "[claude] Credentials were refreshed externally during retry; using disk token."
+                    )
+                    return fresh
+                delay = _parse_retry_after(
+                    getattr(exc, "headers", None), OAUTH_REFRESH_RETRY_DELAYS[attempt]
+                )
+                logger.warning(
+                    "[claude] OAuth token refresh returned HTTP %d (attempt %d/%d); retrying in %.1fs...",
+                    exc.code,
+                    attempt + 1,
+                    total_attempts,
+                    delay,
+                )
+                time.sleep(delay)
+                continue
+            raise RuntimeError(
+                f"OAuth token refresh failed (HTTP {exc.code}): {err_body}"
+            ) from exc
+
+    assert token_data is not None
     new_access_token = token_data.get("access_token")
     if not new_access_token:
         raise RuntimeError("OAuth token refresh response did not contain access_token")
@@ -292,6 +352,36 @@ def refresh_oauth_token(
     # Persist rotated refreshToken and new accessToken atomically before using them.
     save_oauth_credentials(credentials_path, data)
     return str(new_access_token)
+
+
+def refresh_oauth_token_via_cli(
+    credentials_path: Path,
+    claude_bin: str | None,
+    previous_token: str,
+    timeout: int = 30,
+) -> str | None:
+    """Fallback: check disk or invoke `claude auth status` to let Claude CLI refresh credentials."""
+    fresh = _disk_token_is_fresh(credentials_path, previous_token)
+    if fresh:
+        return fresh
+    if not claude_bin:
+        return None
+    logger.info(
+        "[claude] Attempting fallback OAuth token refresh via Claude CLI (%s auth status)...",
+        claude_bin,
+    )
+    try:
+        subprocess.run(
+            [claude_bin, "auth", "status"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("[claude] Fallback Claude CLI refresh failed: %s", exc)
+        return None
+    return _disk_token_is_fresh(credentials_path, previous_token)
 
 
 def fetch_usage_payload(
@@ -460,20 +550,40 @@ def send_haiku_ping(
     return True, snippet
 
 
+def _refresh_with_fallback(
+    credentials_path: Path,
+    claude_bin: str | None,
+    claude_version: str,
+    current_token: str,
+) -> str:
+    """Refresh OAuth token via endpoint, falling back to Claude CLI / disk on failure."""
+    try:
+        return refresh_oauth_token(credentials_path, claude_version=claude_version)
+    except Exception as exc:
+        fallback = refresh_oauth_token_via_cli(
+            credentials_path, claude_bin, current_token
+        )
+        if fallback:
+            logger.info("[claude] Recovered fresh OAuth token via fallback after: %s", exc)
+            return fallback
+        raise
+
+
 def query_quota_with_refresh(
     credentials_path: Path,
     claude_bin: str | None = None,
     claude_version: str = "2.1.0",
 ) -> QuotaStatus:
     """Fetch usage status; if token is expired/expiring or returns 401, refresh OAuth token and retry once."""
-    del claude_bin  # Kept for signature compatibility; refresh uses the OAuth token endpoint directly.
     token, expires_at_ms = load_oauth_token(credentials_path)
     refreshed = False
 
     now_ms = time.time() * 1000
     if expires_at_ms is not None and now_ms >= (expires_at_ms - TOKEN_EXPIRY_BUFFER_MS):
         try:
-            token = refresh_oauth_token(credentials_path, claude_version=claude_version)
+            token = _refresh_with_fallback(
+                credentials_path, claude_bin, claude_version, token
+            )
             refreshed = True
         except Exception as exc:
             if now_ms < expires_at_ms:
@@ -499,8 +609,8 @@ def query_quota_with_refresh(
                 logger.warning(
                     "[claude] Usage API returned 401; refreshing OAuth token and retrying..."
                 )
-                token = refresh_oauth_token(
-                    credentials_path, claude_version=claude_version
+                token = _refresh_with_fallback(
+                    credentials_path, claude_bin, claude_version, token
                 )
             payload = fetch_usage_payload(token, claude_version=claude_version)
         else:
@@ -695,6 +805,7 @@ def print_claude_status(
         quota = status.to_dict()
         state = dict(load_claude_state(state_dir) or {})
         state.pop("last_error", None)
+        state.pop("last_error_at", None)
     else:
         state = load_claude_state(state_dir)
         if not state or "quota" not in state:

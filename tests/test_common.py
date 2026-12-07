@@ -83,5 +83,31 @@ class TestConfigAndLocks(unittest.TestCase):
                     self.assertFalse(got_claude_again)
 
 
+class TestPrintQuotaBlock(unittest.TestCase):
+    def test_stale_expired_cache_and_last_error_at_formatting(self) -> None:
+        quota = {
+            "session_active": True,
+            "session_quota_left_pct": 100.0,
+            "session_utilization_pct": 0.0,
+            "session_resets_at": "2020-01-01T10:00:00+00:00",
+            "weekly_quota_left_pct": 50.0,
+            "weekly_resets_at": "2099-01-01T00:00:00+00:00",
+            "checked_at": "2020-01-01T09:00:00+00:00",
+        }
+        state = {
+            "last_action": "none",
+            "last_error": "OAuth token refresh failed (HTTP 429)",
+            "last_error_at": "2020-01-01T11:00:00+00:00",
+        }
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            common.print_quota_block("Claude", quota, state)
+        out = buf.getvalue()
+        self.assertIn("Claude Session Window : EXPIRED (stale cache)", out)
+        self.assertIn("Next Session Reset    : expired (", out)
+        self.assertIn("Last Error At         :", out)
+        self.assertIn("Last Error            : OAuth token refresh failed (HTTP 429)", out)
+
+
 if __name__ == "__main__":
     unittest.main()

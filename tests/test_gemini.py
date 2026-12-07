@@ -209,6 +209,39 @@ class TestGeminiCycle(unittest.TestCase):
         self.assertEqual(saved["groups"]["gemini"]["last_action"], "ping_failed")
         self.assertIn("boom", saved["last_error"])
 
+    def test_print_gemini_status_separates_provider_level_error(self) -> None:
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            gemini.save_gemini_state(
+                state_dir,
+                {
+                    "groups": {
+                        "gemini": {
+                            "quota": {
+                                "group": "Gemini Models",
+                                "checked_at": "2026-12-07T14:30:39+00:00",
+                                "session_active": False,
+                                "session_utilization_pct": 0.0,
+                                "session_quota_left_pct": 100.0,
+                            },
+                            "last_action": "none",
+                        }
+                    },
+                    "last_error": "agy /usage failed (rc=1): Authentication required",
+                    "last_error_at": "2026-12-07T17:36:46+00:00",
+                },
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = gemini.print_gemini_status(self._config(), state_dir, live=False)
+            self.assertEqual(rc, 0)
+            out = buf.getvalue()
+            self.assertIn("\n\nGemini Last Error At  :", out)
+            self.assertIn("Gemini Last Error     : agy /usage failed", out)
+
 
 if __name__ == "__main__":
     unittest.main()

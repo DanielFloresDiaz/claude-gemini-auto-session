@@ -241,17 +241,32 @@ def acquire_lock(state_dir: Path, lock_filename: str) -> Iterator[bool]:
 
 
 def print_quota_block(title: str, quota: dict[str, Any], state: dict[str, Any]) -> None:
-    active_str = "ACTIVE" if quota.get("session_active") else "NOT STARTED"
+    now = datetime.now(timezone.utc)
+    reset_dt = (
+        parse_iso_timestamp(quota.get("session_resets_at"))
+        if quota.get("session_active")
+        else None
+    )
+    remaining = (reset_dt - now).total_seconds() if reset_dt else None
+    window_expired = bool(
+        quota.get("session_active") and remaining is not None and remaining <= 0
+    )
+
+    if window_expired:
+        active_str = "EXPIRED (stale cache)"
+    elif quota.get("session_active"):
+        active_str = "ACTIVE"
+    else:
+        active_str = "NOT STARTED"
+
     print(f"{title + ' Session Window':<22}: {active_str}")
     print(
         f"5-Hour Quota Left     : {quota.get('session_quota_left_pct')}% "
         f"(used {quota.get('session_utilization_pct')}%)"
     )
-    if quota.get("session_active"):
-        reset_dt = parse_iso_timestamp(quota.get("session_resets_at"))
-        remaining = (
-            (reset_dt - datetime.now(timezone.utc)).total_seconds() if reset_dt else None
-        )
+    if window_expired:
+        print(f"Next Session Reset    : expired ({format_local_time(reset_dt)})")
+    elif quota.get("session_active"):
         print(
             f"Next Session Reset    : in {format_duration(remaining)} "
             f"({format_local_time(reset_dt)})"
@@ -261,10 +276,14 @@ def print_quota_block(title: str, quota: dict[str, Any], state: dict[str, Any]) 
 
     if quota.get("weekly_quota_left_pct") is not None:
         w_dt = parse_iso_timestamp(quota.get("weekly_resets_at"))
-        w_rem = (w_dt - datetime.now(timezone.utc)).total_seconds() if w_dt else None
+        w_rem = (w_dt - now).total_seconds() if w_dt else None
+        if w_rem is not None and w_rem <= 0:
+            w_detail = f"reset passed: {format_local_time(w_dt)}"
+        else:
+            w_detail = f"resets in {format_duration(w_rem)}"
         print(
             f"7-Day Quota Left      : {quota.get('weekly_quota_left_pct')}% "
-            f"(resets in {format_duration(w_rem)})"
+            f"({w_detail})"
         )
 
     print(
@@ -279,6 +298,11 @@ def print_quota_block(title: str, quota: dict[str, Any], state: dict[str, Any]) 
             f"{format_local_time(parse_iso_timestamp(state['last_ping_at']))}"
         )
     if state.get("last_error"):
+        if state.get("last_error_at"):
+            print(
+                f"Last Error At         : "
+                f"{format_local_time(parse_iso_timestamp(state['last_error_at']))}"
+            )
         print(f"Last Error            : {state['last_error']}")
 
 

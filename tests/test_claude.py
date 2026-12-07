@@ -475,6 +475,95 @@ class TestClaudeOAuthRefresh(unittest.TestCase):
             self.assertTrue(status.session_active)
             refresh_mock.assert_not_called()
 
+    def test_refresh_oauth_token_retries_on_429_and_succeeds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            creds = Path(tmp) / ".credentials.json"
+            creds.write_text(
+                json.dumps(
+                    {
+                        "claudeAiOauth": {
+                            "accessToken": "old-access",
+                            "refreshToken": "old-refresh",
+                            "expiresAt": 1000,
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            http_429 = urllib.error.HTTPError(
+                claude.OAUTH_TOKEN_URL,
+                429,
+                "Too Many Requests",
+                {"Retry-After": "3"},
+                io.BytesIO(b'{"error":{"type":"rate_limit_error"}}'),
+            )
+            ok_resp = self._mock_urlopen_response(
+                {"access_token": "retried-access", "refresh_token": "retried-refresh", "expires_in": 3600}
+            )
+            with (
+                mock.patch.object(
+                    claude.urllib.request, "urlopen", side_effect=[http_429, ok_resp]
+                ) as urlopen_mock,
+                mock.patch.object(claude.time, "sleep") as sleep_mock,
+            ):
+                token = claude.refresh_oauth_token(creds, claude_version="2.1.337")
+
+            self.assertEqual(token, "retried-access")
+            self.assertEqual(urlopen_mock.call_count, 2)
+            sleep_mock.assert_called_once_with(3.0)
+
+    def test_query_quota_falls_back_to_cli_refresh_when_endpoint_rate_limited(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            creds = Path(tmp) / ".credentials.json"
+            creds.write_text(
+                json.dumps(
+                    {
+                        "claudeAiOauth": {
+                            "accessToken": "expired-token",
+                            "refreshToken": "rt-1",
+                            "expiresAt": int((time.time() - 60) * 1000),
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            usage_payload = {
+                "five_hour": {"utilization": 0.0, "resets_at": "2099-01-01T00:00:00+00:00"}
+            }
+
+            def fake_cli_run(cmd, **_kwargs):
+                self.assertEqual(cmd, ["/fake/claude", "auth", "status"])
+                creds.write_text(
+                    json.dumps(
+                        {
+                            "claudeAiOauth": {
+                                "accessToken": "cli-refreshed-token",
+                                "refreshToken": "rt-2",
+                                "expiresAt": int((time.time() + 3600) * 1000),
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return mock.Mock(returncode=0, stdout="{}", stderr="")
+
+            with (
+                mock.patch.object(
+                    claude,
+                    "refresh_oauth_token",
+                    side_effect=RuntimeError("OAuth token refresh failed (HTTP 429): rate_limit_error"),
+                ),
+                mock.patch.object(claude.subprocess, "run", side_effect=fake_cli_run) as run_mock,
+                mock.patch.object(claude, "fetch_usage_payload", return_value=usage_payload) as fetch_mock,
+            ):
+                status = claude.query_quota_with_refresh(
+                    creds, claude_bin="/fake/claude", claude_version="2.1.337"
+                )
+
+            self.assertTrue(status.session_active)
+            run_mock.assert_called_once()
+            fetch_mock.assert_called_once_with("cli-refreshed-token", claude_version="2.1.337")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,7 +3,6 @@ Description=Run Gemini Auto-Session every 30 minutes (User Timer - catch-up on w
 
 [Timer]
 OnCalendar=*:00/30:00
-OnBootSec=1min
 AccuracySec=1min
 Persistent=true
 Unit=gemini-auto-session.service

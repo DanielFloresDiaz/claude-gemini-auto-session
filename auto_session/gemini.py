@@ -634,5 +634,11 @@ def print_gemini_status(
         )
         print_quota_block("Group", quota, entry)
     if state.get("last_error") and not live:
-        print(f"Last Error            : {state['last_error']}")
+        print()
+        if state.get("last_error_at"):
+            print(
+                f"Gemini Last Error At  : "
+                f"{format_local_time(parse_iso_timestamp(state['last_error_at']))}"
+            )
+        print(f"Gemini Last Error     : {state['last_error']}")
     return 0
