@@ -34,7 +34,7 @@ Each provider runs with its own systemd service/timer (`claude-auto-session.{ser
    - Wraps execution in `systemd-inhibit --what=sleep --mode=block` so the system cannot re-suspend mid-check, then immediately drops privileges to your user account via `runuser`.
    - Waits up to 60 seconds for Wi-Fi / network connectivity to come back after waking.
 3. **Claude quota & minimal Haiku ping**:
-   - Reads your existing Claude Code OAuth credentials from `~/.claude/.credentials.json` (refreshing via `claude auth status` on 401/expiry) and queries `https://api.anthropic.com/api/oauth/usage`.
+   - Reads your existing Claude Code OAuth credentials from `~/.claude/.credentials.json` (when the token has expired it reuses a token Claude Code already refreshed on disk, otherwise refreshes it once and backs off after failures such as HTTP 429; if that fails it lets the Claude CLI renew the token with the regular Haiku ping) and queries `https://api.anthropic.com/api/oauth/usage`.
    - Only when the 5-hour session window is **not started** (and weekly quota is below 100%), runs:
      ```bash
      claude -p "hi" --model haiku --no-session-persistence --tools "" --permission-prompts none --output-format text
