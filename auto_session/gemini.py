@@ -9,7 +9,7 @@ import re
 import shutil
 import subprocess
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -268,24 +268,54 @@ def is_gemini_window_active(
     now: datetime,
     last_ping_at: datetime | None = None,
     window_seconds: int = GEMINI_WINDOW_SECONDS,
+    prev_reset_time: datetime | None = None,
+    prev_active: bool | None = None,
 ) -> bool:
     """Decide whether a 5-hour bucket's window is running.
 
-    Observed `agy /usage` semantics: the window (and its fixed `reset_time`) starts with
-    the first request; afterwards `reset_time` stays fixed and counts down. An untouched
-    window is treated as "not started" when `reset_time` is missing / in the past, or when
-    the bucket is completely full and its `reset_time` simply floats at now + 5h. A full
-    floating bucket right after our own ping (usage rounded to 0) still counts as active.
+    Observed `agy /usage` semantics:
+    - The window (and its fixed `reset_time`) starts with the first request; afterwards
+      `reset_time` stays fixed and counts down.
+    - An untouched window is "not started" when `reset_time` is missing / in the past, or
+      when the bucket is completely full and `reset_time` floats at `now + 5h`.
+    - When a previous window expires at `prev_reset_time`, the backend temporarily rolls
+      `reset_time` forward to `prev_reset_time + 5h` with 100% quota remaining for ~30–60m
+      before clearing it. If `prev_reset_time <= now` and the bucket is still 100% full
+      with no ping since `prev_reset_time`, that rolled-over window is not started yet.
+    - A full bucket right after our own ping for *this* window (usage rounded to 0) still
+      counts as active.
     """
     if bucket is None or bucket.reset_time is None or bucket.reset_time <= now:
         return False
     if bucket.remaining_fraction is not None and bucket.remaining_fraction >= 0.9999:
         until_reset = (bucket.reset_time - now).total_seconds()
-        if abs(until_reset - window_seconds) <= 120:
-            return bool(
-                last_ping_at is not None
-                and 0 <= (now - last_ping_at).total_seconds() < window_seconds
+        window_start = bucket.reset_time - timedelta(seconds=window_seconds)
+        pinged_this_window = (
+            last_ping_at is not None
+            and last_ping_at <= now
+            and last_ping_at >= window_start - timedelta(seconds=120)
+            and (
+                prev_reset_time is None
+                or prev_reset_time > now
+                or last_ping_at >= prev_reset_time
             )
+        )
+        if abs(until_reset - window_seconds) <= 120:
+            return pinged_this_window
+        if (
+            prev_reset_time is not None
+            and prev_reset_time <= now
+            and bucket.reset_time > prev_reset_time
+            and not pinged_this_window
+        ):
+            return False
+        if (
+            prev_active is False
+            and prev_reset_time is not None
+            and abs((bucket.reset_time - prev_reset_time).total_seconds()) <= 120
+            and not pinged_this_window
+        ):
+            return False
     return True
 
 
@@ -293,12 +323,14 @@ def parse_agy_usage(
     data: dict[str, Any],
     now: datetime | None = None,
     last_pings: dict[str, datetime | None] | None = None,
+    prev_quotas: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, GeminiGroupStatus]:
     """Parse `agy /usage` data into per-group statuses keyed by group key."""
     checked_at = now or datetime.now(timezone.utc)
     if checked_at.tzinfo is None:
         checked_at = checked_at.replace(tzinfo=timezone.utc)
     last_pings = last_pings or {}
+    prev_quotas = prev_quotas or {}
     result: dict[str, GeminiGroupStatus] = {}
     for group in data.get("groups") or []:
         if not isinstance(group, dict):
@@ -321,12 +353,23 @@ def parse_agy_usage(
                 five_hour = bucket
             elif bucket.window == "weekly" or bucket.id.endswith("-weekly"):
                 weekly = bucket
+        prev_q = prev_quotas.get(key) or {}
+        prev_reset_time = parse_iso_timestamp(prev_q.get("session_resets_at"))
+        prev_active = (
+            prev_q.get("session_active")
+            if isinstance(prev_q.get("session_active"), bool)
+            else None
+        )
         result[key] = GeminiGroupStatus(
             key=key,
             name=str(group.get("name") or key),
             checked_at=checked_at,
             session_active=is_gemini_window_active(
-                five_hour, checked_at, last_pings.get(key)
+                five_hour,
+                checked_at,
+                last_pings.get(key),
+                prev_reset_time=prev_reset_time,
+                prev_active=prev_active,
             ),
             five_hour=five_hour,
             weekly=weekly,
@@ -437,9 +480,17 @@ def run_gemini_cycle(
                 for k, v in prev_groups.items()
             }
 
+        def _prev_quotas() -> dict[str, dict[str, Any]]:
+            return {
+                k: dict((v or {}).get("quota") or {})
+                for k, v in prev_groups.items()
+            }
+
         try:
             groups = parse_agy_usage(
-                fetch_agy_usage(agy_bin, cwd, timeout), last_pings=_last_pings()
+                fetch_agy_usage(agy_bin, cwd, timeout),
+                last_pings=_last_pings(),
+                prev_quotas=_prev_quotas(),
             )
         except Exception as exc:
             return _fail(f"Failed to query Gemini quota: {exc}")
@@ -546,7 +597,9 @@ def run_gemini_cycle(
             prev_groups = new_groups
             try:
                 confirmed = parse_agy_usage(
-                    fetch_agy_usage(agy_bin, cwd, timeout), last_pings=_last_pings()
+                    fetch_agy_usage(agy_bin, cwd, timeout),
+                    last_pings=_last_pings(),
+                    prev_quotas=_prev_quotas(),
                 )
                 for key, status in confirmed.items():
                     if key in new_groups:
@@ -603,11 +656,16 @@ def print_gemini_status(
             k: parse_iso_timestamp((v or {}).get("last_ping_at"))
             for k, v in groups_state.items()
         }
+        prev_quotas = {
+            k: dict((v or {}).get("quota") or {})
+            for k, v in groups_state.items()
+        }
         live_groups = parse_agy_usage(
             fetch_agy_usage(
                 agy_bin, _agy_cwd(state_dir), int(config["cli_timeout_seconds"])
             ),
             last_pings=last_pings,
+            prev_quotas=prev_quotas,
         )
         merged: dict[str, Any] = {}
         for key, status in live_groups.items():

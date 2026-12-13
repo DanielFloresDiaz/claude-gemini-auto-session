@@ -114,6 +114,88 @@ class TestGeminiUsageParsing(unittest.TestCase):
         )
         self.assertTrue(groups["gemini"].session_active)
 
+    def test_previous_window_ping_does_not_keep_new_floating_window_active(self) -> None:
+        # Mirrors Dec 12 09:00:50: previous window pinged at 04:00:53 (4h 59m 57s ago),
+        # expired at 09:00:17, and backend rolled reset_time to 14:00:17 (4h 59m 27s away).
+        now = datetime(2026, 12, 12, 8, 0, 50, tzinfo=timezone.utc)
+        groups = gemini.parse_agy_usage(
+            _agy_usage_data(gemini_frac=1.0, gemini_reset="2026-12-12T13:00:17Z"),
+            now=now,
+            last_pings={"gemini": datetime(2026, 12, 12, 3, 0, 53, tzinfo=timezone.utc)},
+            prev_quotas={
+                "gemini": {
+                    "session_active": True,
+                    "session_resets_at": "2026-12-12T08:00:17+00:00",
+                }
+            },
+        )
+        self.assertFalse(groups["gemini"].session_active)
+
+    def test_rolled_over_full_bucket_after_prev_reset_is_not_started(self) -> None:
+        # Mirrors Dec 12 15:30:28: previous window expired at 15:01:07, and 29m later
+        # backend still holds phantom reset_time = 20:01:07 (4h 30m 38s away) at 100%.
+        now = datetime(2026, 12, 12, 14, 30, 28, tzinfo=timezone.utc)
+        groups = gemini.parse_agy_usage(
+            _agy_usage_data(gemini_frac=1.0, gemini_reset="2026-12-12T19:01:07Z"),
+            now=now,
+            last_pings={"gemini": datetime(2026, 12, 12, 9, 0, 55, tzinfo=timezone.utc)},
+            prev_quotas={
+                "gemini": {
+                    "session_active": True,
+                    "session_resets_at": "2026-12-12T14:01:07+00:00",
+                }
+            },
+        )
+        self.assertFalse(groups["gemini"].session_active)
+
+    def test_rolled_over_bucket_with_usage_is_active(self) -> None:
+        now = datetime(2026, 12, 12, 14, 30, 28, tzinfo=timezone.utc)
+        groups = gemini.parse_agy_usage(
+            _agy_usage_data(gemini_frac=0.95, gemini_reset="2026-12-12T19:01:07Z"),
+            now=now,
+            last_pings={"gemini": datetime(2026, 12, 12, 9, 0, 55, tzinfo=timezone.utc)},
+            prev_quotas={
+                "gemini": {
+                    "session_active": True,
+                    "session_resets_at": "2026-12-12T14:01:07+00:00",
+                }
+            },
+        )
+        self.assertTrue(groups["gemini"].session_active)
+
+    def test_prev_inactive_rolled_over_reset_stays_inactive_without_ping(self) -> None:
+        # After a dry-run or failed ping saved session_active=False with the phantom reset,
+        # the next check still treats that same 100%-full reset as not started.
+        now = datetime(2026, 12, 12, 14, 35, 0, tzinfo=timezone.utc)
+        groups = gemini.parse_agy_usage(
+            _agy_usage_data(gemini_frac=1.0, gemini_reset="2026-12-12T19:01:07Z"),
+            now=now,
+            last_pings={"gemini": datetime(2026, 12, 12, 9, 0, 55, tzinfo=timezone.utc)},
+            prev_quotas={
+                "gemini": {
+                    "session_active": False,
+                    "session_resets_at": "2026-12-12T19:01:07+00:00",
+                }
+            },
+        )
+        self.assertFalse(groups["gemini"].session_active)
+
+    def test_ongoing_active_window_rounding_back_to_full_stays_active(self) -> None:
+        # Mid-window (before prev_reset_time), tiny ping usage can round back to 100%.
+        now = datetime(2026, 12, 12, 10, 30, 50, tzinfo=timezone.utc)
+        groups = gemini.parse_agy_usage(
+            _agy_usage_data(gemini_frac=1.0, gemini_reset="2026-12-12T14:01:07Z"),
+            now=now,
+            last_pings={"gemini": datetime(2026, 12, 12, 9, 0, 55, tzinfo=timezone.utc)},
+            prev_quotas={
+                "gemini": {
+                    "session_active": True,
+                    "session_resets_at": "2026-12-12T14:01:07+00:00",
+                }
+            },
+        )
+        self.assertTrue(groups["gemini"].session_active)
+
     def test_tsv_fallback_parser(self) -> None:
         text = (
             "Gemini Models\tWeekly Limit Remaining\t75%\t2026-12-13T07:15:41Z\n"
@@ -189,6 +271,60 @@ class TestGeminiCycle(unittest.TestCase):
         ping_mock.assert_not_called()
         assert saved is not None
         self.assertEqual(saved["groups"]["gemini"]["last_action"], "none")
+
+    def test_rolled_over_phantom_window_triggers_ping_and_confirms_active(self) -> None:
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        prev_reset = now - timedelta(minutes=29)
+        rolled_reset = prev_reset + timedelta(hours=5)
+        old_ping = prev_reset - timedelta(hours=5)
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        state_dir = Path(tmp.name) / "state"
+        gemini.save_gemini_state(
+            state_dir,
+            {
+                "groups": {
+                    "gemini": {
+                        "quota": {
+                            "group": "Gemini Models",
+                            "checked_at": (now - timedelta(minutes=30)).isoformat(),
+                            "session_active": True,
+                            "session_resets_at": prev_reset.isoformat(),
+                        },
+                        "managed_model": "gemini-4-hydrogen-low",
+                        "last_action": "none",
+                        "last_ping_at": old_ping.isoformat(),
+                    }
+                }
+            },
+        )
+        rolled_usage = _agy_usage_data(
+            gemini_frac=1.0, gemini_reset=rolled_reset.isoformat()
+        )
+        # Even if post-ping usage rounds to 100.0% and keeps the rolled reset_time,
+        # confirmation must recognize the window as active because we just pinged.
+        with (
+            mock.patch.object(gemini, "wait_for_network", return_value=True),
+            mock.patch.object(gemini, "find_agy_binary", return_value="/fake/agy"),
+            mock.patch.object(
+                gemini, "fetch_agy_usage", side_effect=[rolled_usage, rolled_usage]
+            ),
+            mock.patch.object(
+                gemini, "send_agy_ping", return_value=(True, "Hi!")
+            ) as ping_mock,
+            mock.patch.object(gemini.time, "sleep"),
+            mock.patch.object(gemini, "is_within_active_hours", return_value=True),
+        ):
+            rc = gemini.run_gemini_cycle(self._config(), state_dir)
+        self.assertEqual(rc, 0)
+        ping_mock.assert_called_once()
+        saved = gemini.load_gemini_state(state_dir)
+        assert saved is not None
+        self.assertEqual(
+            saved["groups"]["gemini"]["last_action"], "pinged_session_started"
+        )
+        self.assertTrue(saved["groups"]["gemini"]["quota"]["session_active"])
 
     def test_gemini_weekly_exhausted_skips_ping(self) -> None:
         rc, ping_mock, saved = self._run(
